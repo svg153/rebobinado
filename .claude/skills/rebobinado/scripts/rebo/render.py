@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import xml.etree.ElementTree as ET
 from datetime import date
 from pathlib import Path
 
@@ -192,6 +193,88 @@ def _unique_ids(svg: str, uid: str) -> str:
     """Prefija los id del SVG para que dos copias en la misma página no colisionen."""
     for i in sorted(set(re.findall(r'id="([^"]+)"', svg)), key=len, reverse=True):
         svg = svg.replace(f'id="{i}"', f'id="{i}-{uid}"').replace(f'#{i})', f'#{i}-{uid})')
+    return svg
+
+
+LOGO_MAX_BYTES = 512 * 1024  # tamaño máximo del logo SVG personalizado
+
+_SVG_NS = "http://www.w3.org/2000/svg"
+
+# Lista blanca de elementos gráficos permitidos en un logo. Todo lo que no esté
+# aquí (script, foreignObject, animate, set, iframe, a, handler…) se rechaza:
+# la página generada se abre en el navegador, así que un SVG activo sería XSS.
+_LOGO_ALLOWED_TAGS = {
+    "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+    "text", "tspan", "defs", "symbol", "use", "clippath", "mask",
+    "lineargradient", "radialgradient", "stop", "title", "desc", "style", "image",
+}
+
+# CSS con referencias externas (@import, url() fuera de #id, expression) o cualquier
+# handler de evento (onclick=, onload=, onbegin=…) es un vector de ejecución.
+_LOGO_CSS_BAD = re.compile(r"url\s*\((?!#)|@import|expression\s*\(", re.IGNORECASE)
+
+
+def validate_logo_svg(path) -> str:
+    """Valida un logo SVG personalizado de forma estricta y devuelve su texto.
+
+    Reglas: XML bien formado, sin DOCTYPE/ENTITY, tamaño acotado, solo elementos
+    gráficos de la lista blanca y del namespace SVG, sin handlers de evento y con
+    referencias puramente locales (href="#id" o data:image/ en <image>).
+    Lanza SystemExit con un mensaje claro si el fichero no cumple.
+    """
+    p = Path(path)
+    try:
+        svg = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise SystemExit(f"--logo: no puedo leer {p}: {e}")
+    if len(svg.encode("utf-8")) > LOGO_MAX_BYTES:
+        raise SystemExit(f"--logo: {p} supera el tamaño máximo ({LOGO_MAX_BYTES // 1024} KB)")
+    low = svg.lower()
+    if "<!doctype" in low or "<!entity" in low:
+        raise SystemExit(f"--logo: {p} no debe declarar DOCTYPE ni ENTITY")
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError:
+        raise SystemExit(f"--logo: {p} no es un XML/SVG bien formado")
+    if root.tag not in ("{" + _SVG_NS + "}svg", "svg"):
+        # Sin raíz <svg>, <style>/<image> quedarían fuera de contexto al incrustarse
+        # en el HTML (estilos a todo el documento, <image src> mapeado a <img>).
+        raise SystemExit(f"--logo: {p} debe tener como raíz un elemento <svg>")
+    for el in root.iter():
+        tag = el.tag
+        if not isinstance(tag, str):  # comentarios, processing instructions
+            continue
+        if tag.startswith("{"):
+            ns, _, local = tag[1:].partition("}")
+            if ns != _SVG_NS:
+                raise SystemExit(f"--logo: {p} contiene un elemento fuera del namespace SVG (<{local}>)")
+        else:
+            local = tag
+        if local.lower() not in _LOGO_ALLOWED_TAGS:
+            raise SystemExit(f"--logo: {p} contiene un elemento no permitido (<{local}>)")
+        is_image = local.lower() == "image"
+        for attr, val in el.attrib.items():
+            aname = attr[1:].partition("}")[2] if attr.startswith("{") else attr
+            aname = aname.lower()
+            if aname.startswith("on"):
+                raise SystemExit(f"--logo: {p} contiene un handler de evento ({aname}=…)")
+            if aname == "href" or aname == "src":
+                if val.startswith("#") or (is_image and val.startswith("data:image/")):
+                    continue
+                raise SystemExit(f"--logo: {p} contiene una referencia no local ({aname}=\"{val[:60]}…\")")
+            if _LOGO_CSS_BAD.search(val):
+                # Atributos de presentación (fill, filter, clip-path, mask…) también
+                # aceptan url(); sin este chequeo permitirían fetches externos.
+                raise SystemExit(f"--logo: {p} contiene CSS con referencias externas en el atributo {aname}")
+            if aname == "style" and "\\" in val:
+                # Los escapes CSS (u\72 l, @\69 mport) evaden la regex anterior
+                # porque el navegador los resuelve a url(/@import legítimos.
+                raise SystemExit(f"--logo: {p} contiene CSS escapado (barra invertida) en style")
+        if local.lower() == "style" and el.text:
+            if _LOGO_CSS_BAD.search(el.text):
+                raise SystemExit(f"--logo: {p} contiene CSS con referencias externas en <style>")
+            if "\\" in el.text:
+                raise SystemExit(f"--logo: {p} contiene CSS escapado (barra invertida) en <style>")
     return svg
 
 

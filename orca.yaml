@@ -1,0 +1,6 @@
+# Orca workspace configuration for svg153/rebobinado.
+# Solo biblioteca estandar de Python; sin dependencias que instalar (tests: python -m unittest discover -s tests).
+defaultTabs:
+  - title: Agent
+  - title: Git status
+    command: git status --short
